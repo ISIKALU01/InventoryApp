@@ -58,16 +58,29 @@ const CUSTOMER_FIELDS = [
   { name: "birthday", label: "Birthday", type: "date", span: "half" },
   {
     name: "balance",
-    label: "Balance",
+    label: "Starting Balance",
     type: "number",
     prefix: "₦",
     span: "half",
-    hint: "Negative if the customer owes you",
+    hint: "Money they already have with you. Later, use Receive money on their profile",
+    newOnly: true,
   },
-  { name: "credit_limit", label: "Credit Limit", type: "number", prefix: "₦", span: "half" },
+  {
+    name: "credit_limit",
+    label: "Credit Limit",
+    type: "number",
+    prefix: "₦",
+    span: "half",
+    hint: "The most they may owe from sales on credit",
+  },
   { name: "address", label: "Address", placeholder: "Street address" },
   { name: "notes", label: "Notes", type: "textarea", placeholder: "Anything worth remembering" },
 ];
+
+// Balance and debt only change through the customer's statement (deposits,
+// sales, adjustments), so editing a customer doesn't show or send them
+const EDIT_FIELDS = CUSTOMER_FIELDS.filter((field) => !field.newOnly);
+const NEW_FIELDS = CUSTOMER_FIELDS.map(({ newOnly, ...field }) => field);
 
 const EMPTY_CUSTOMER = {
   name: "",
@@ -87,20 +100,22 @@ const GENDER_BADGE = {
   other: "bg-purple-50 text-purple-700",
 };
 
+// balance: money they have with you. limit_amount_order: what they owe from sales on credit
 const balanceOf = (customer) => parseFloat(customer.balance) || 0;
+const debtOf = (customer) => parseFloat(customer.limit_amount_order) || 0;
 
 const balanceStatus = (customer) => {
-  const balance = balanceOf(customer);
-  if (balance < 0) return "owing";
-  if (balance > 0) return "credit";
+  if (debtOf(customer) > 0) return "owing";
+  if (balanceOf(customer) > 0) return "credit";
   return "settled";
 };
 
 const capitalize = (value) => (value ? value.charAt(0).toUpperCase() + value.slice(1) : "—");
 
-// Negative balance = the customer owes the business
+// What they owe (red) comes first; otherwise the money they have with you
 const BalanceCell = ({ customer, align = "right" }) => {
   const balance = balanceOf(customer);
+  const debt = debtOf(customer);
   const status = balanceStatus(customer);
   return (
     <div className={align === "right" ? "text-right" : ""}>
@@ -109,10 +124,14 @@ const BalanceCell = ({ customer, align = "right" }) => {
           status === "owing" ? "text-red-600" : status === "credit" ? "text-green-700" : "text-gray-900"
         }`}
       >
-        {formatNaira(Math.abs(balance))}
+        {formatNaira(status === "owing" ? debt : balance)}
       </div>
       <div className="text-[11px] text-gray-500">
-        {status === "owing" ? "Owes you" : status === "credit" ? "In credit" : "Settled"}
+        {status === "owing"
+          ? `Owes you${balance > 0 ? ` · ${formatNaira(balance)} on account` : ""}`
+          : status === "credit"
+            ? "On account"
+            : "Settled"}
       </div>
     </div>
   );
@@ -201,8 +220,8 @@ export default function CustomerManagement() {
 
   const debtors = customers.filter((c) => balanceStatus(c) === "owing");
   const creditors = customers.filter((c) => balanceStatus(c) === "credit");
-  const debtAmount = debtors.reduce((sum, c) => sum + Math.abs(balanceOf(c)), 0);
-  const creditAmount = creditors.reduce((sum, c) => sum + balanceOf(c), 0);
+  const debtAmount = debtors.reduce((sum, c) => sum + debtOf(c), 0);
+  const creditAmount = customers.reduce((sum, c) => sum + balanceOf(c), 0);
 
   const tiles = [
     { icon: Users, iconClass: "bg-blue-50 text-blue-700", label: "Total Customers", value: customers.length },
@@ -217,9 +236,9 @@ export default function CustomerManagement() {
     {
       icon: ArrowUpCircle,
       iconClass: "bg-green-50 text-green-700",
-      label: "Creditors",
-      value: creditors.length,
-      hint: `${formatNaira(creditAmount)} held in credit`,
+      label: "Money on account",
+      value: formatNaira(creditAmount),
+      hint: `${creditors.length} customer${creditors.length === 1 ? "" : "s"} with money and no debt`,
       hintClass: "text-green-700",
     },
   ];
@@ -335,7 +354,12 @@ export default function CustomerManagement() {
                   <td className="px-3 py-3">
                     <BalanceCell customer={customer} />
                   </td>
-                  <td className="px-3 py-3 text-right text-gray-700 truncate">{formatNaira(customer.credit_limit)}</td>
+                  <td className="px-3 py-3 text-right">
+                    <div className="text-gray-700 truncate">{formatNaira(customer.credit_limit)}</div>
+                    {parseFloat(customer.credit_limit) > 0 && (
+                      <div className="text-[11px] text-gray-500 truncate">{formatNaira(customer.available_credit)} left</div>
+                    )}
+                  </td>
                   <td className="px-3 py-3 text-gray-700 truncate">{formatDay(customer.birthday)}</td>
                   {canManage && (
                     <td className="px-5 py-2">
@@ -481,7 +505,7 @@ export default function CustomerManagement() {
                 <FilterSelect value={selectedBalance} onChange={(e) => setSelectedBalance(e.target.value)} aria-label="Filter by balance">
                   <option value="">All Balances</option>
                   <option value="owing">Owing (debtors)</option>
-                  <option value="credit">In credit (creditors)</option>
+                  <option value="credit">Money on account</option>
                   <option value="settled">Settled</option>
                 </FilterSelect>
               </>
@@ -498,11 +522,11 @@ export default function CustomerManagement() {
           title={isEditing ? "Edit Customer" : "Add Customer"}
           subtitle={isEditing ? formCustomer.name : "Save a customer's details and balance"}
           icon={isEditing ? Pencil : UserPlus}
-          fields={CUSTOMER_FIELDS}
+          fields={isEditing ? EDIT_FIELDS : NEW_FIELDS}
           initialValues={
             isEditing
               ? Object.fromEntries(
-                  Object.keys(EMPTY_CUSTOMER).map((k) => [
+                  Object.keys(EMPTY_CUSTOMER).filter((k) => k !== "balance").map((k) => [
                     k,
                     k === "birthday" ? String(formCustomer.birthday || "").slice(0, 10) : formCustomer[k] ?? EMPTY_CUSTOMER[k],
                   ])
@@ -523,12 +547,8 @@ export default function CustomerManagement() {
           details={[
             ["Name", customerToDelete.name],
             ["Phone", customerToDelete.phone || "—"],
-            [
-              "Balance",
-              `${formatNaira(Math.abs(balanceOf(customerToDelete)))} ${
-                balanceStatus(customerToDelete) === "owing" ? "owed" : balanceStatus(customerToDelete) === "credit" ? "credit" : ""
-              }`.trim(),
-            ],
+            ["Balance", formatNaira(balanceOf(customerToDelete))],
+            ["Owes", formatNaira(debtOf(customerToDelete))],
           ]}
           confirmLabel="Delete Customer"
           onConfirm={handleDelete}

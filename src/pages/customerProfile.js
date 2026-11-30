@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/router";
 import {
   AlertTriangle,
@@ -12,6 +12,7 @@ import {
   PiggyBank,
   Plus,
   RefreshCw,
+  Scale,
   StickyNote,
   UserRound,
   Wallet,
@@ -32,16 +33,27 @@ import {
   secondaryButtonClass,
   statLabelClass,
   toDate,
-  toList,
   toolbarButtonClass,
   unwrap,
-  usePagination,
   useToast,
 } from "../components/ui/Boxy";
 
-const DEPOSIT_FIELDS = [
-  { name: "amount", label: "Amount", type: "number", required: true, prefix: "₦", placeholder: "0.00" },
+const RECEIVE_FIELDS = [
+  { name: "amount", label: "Amount received", type: "number", required: true, prefix: "₦", placeholder: "0.00" },
   { name: "description", label: "Description", type: "textarea", placeholder: "e.g. Cash paid at the till" },
+];
+
+const ADJUST_FIELDS = [
+  { name: "balance", label: "Balance should be", type: "number", prefix: "₦", span: "half", hint: "Money they have with you" },
+  { name: "debt", label: "Owes should be", type: "number", prefix: "₦", span: "half", hint: "What they owe you" },
+  {
+    name: "reason",
+    label: "Reason",
+    type: "textarea",
+    required: true,
+    placeholder: "e.g. The deposit of 5 Nov was entered twice",
+    hint: "Shown on the customer's statement",
+  },
 ];
 
 const formatClock = (value) =>
@@ -49,34 +61,80 @@ const formatClock = (value) =>
 
 const capitalize = (value) => (value ? value.charAt(0).toUpperCase() + value.slice(1) : "—");
 
+const num = (value) => parseFloat(value) || 0;
+
+// "+₦2,000.00" / "−₦500.00" for a change on the statement
+const signed = (value) => {
+  const n = num(value);
+  return `${n > 0 ? "+" : "−"}${formatNaira(Math.abs(n))}`;
+};
+
+// One statement line's change, in words the cashier reads at a glance
+const ChangeCell = ({ entry }) => {
+  const balance = num(entry.balance_change);
+  const debt = num(entry.debt_change);
+  return (
+    <div className="space-y-0.5 text-right">
+      {balance !== 0 && (
+        <div className={`font-semibold ${balance > 0 ? "text-green-700" : "text-gray-900"}`}>
+          {signed(balance)} <span className="text-[11px] font-normal text-gray-500">balance</span>
+        </div>
+      )}
+      {debt !== 0 && (
+        <div className={`font-semibold ${debt > 0 ? "text-red-600" : "text-green-700"}`}>
+          {signed(debt)} <span className="text-[11px] font-normal text-gray-500">owed</span>
+        </div>
+      )}
+    </div>
+  );
+};
+
 // Rendered inside Customer Management (with customerId/onBack), or on its own
 // at /customerProfile?id=123
 const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => {
   const router = useRouter();
   const customerId = customerIdProp ?? router.query.id;
   const onBack = onBackProp || (() => router.push("/folio/customer-management"));
-  // Deposits are money in: accountants and admins only
+  // Money in: accountants and admins. Corrections: admins (customers.manage)
   const { can } = useAuth();
-  const canDeposit = can("customers.deposit");
+  const canReceive = can("customers.deposit");
+  const canAdjust = can("customers.manage");
 
   const [customer, setCustomer] = useState(null);
-  const [deposits, setDeposits] = useState([]);
-  const [showAddDeposit, setShowAddDeposit] = useState(false);
+  const [statement, setStatement] = useState({ data: [], meta: { current_page: 1, last_page: 1, per_page: 20, total: 0 } });
+  const [statementPage, setStatementPage] = useState(1);
+  const [statementLoading, setStatementLoading] = useState(false);
+  const [showReceive, setShowReceive] = useState(false);
+  const [showAdjust, setShowAdjust] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const { notify, toastElement } = useToast();
 
-  // Fetch customer details and deposits
+  const fetchStatement = useCallback(
+    async (page) => {
+      setStatementLoading(true);
+      try {
+        const result = await customerAPI.getLedger(customerId, page);
+        setStatement({ data: Array.isArray(result?.data) ? result.data : [], meta: result?.meta || {} });
+        if (result?.customer) setCustomer((prev) => (prev ? { ...prev, ...result.customer } : prev));
+      } catch (err) {
+        console.error("Error loading the statement:", err);
+        setStatement((prev) => ({ ...prev, error: err.message }));
+      } finally {
+        setStatementLoading(false);
+      }
+    },
+    [customerId]
+  );
+
+  // Customer details, and the newest page of their statement
   const fetchCustomerData = async () => {
     setLoading(true);
     setError("");
     try {
-      const [customerData, depositsData] = await Promise.all([
-        customerAPI.getCustomerById(customerId),
-        customerAPI.getCustomerDeposits(customerId),
-      ]);
-      setCustomer(unwrap(customerData, "customer"));
-      setDeposits(toList(depositsData));
+      setCustomer(unwrap(await customerAPI.getCustomerById(customerId), "customer"));
+      setStatementPage(1);
+      await fetchStatement(1);
     } catch (err) {
       setError(err.message);
       console.error("Error loading customer profile:", err);
@@ -88,23 +146,31 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
   useEffect(() => {
     if (customerId) fetchCustomerData();
     else if (router.isReady) setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [customerId, router.isReady]);
 
-  const handleAddDeposit = async (values) => {
+  const goToStatementPage = (page) => {
+    setStatementPage(page);
+    fetchStatement(page);
+  };
+
+  const handleReceive = async (values) => {
     const amount = parseFloat(values.amount);
     if (!(amount > 0)) throw new Error("Enter an amount greater than zero.");
 
-    await customerAPI.addDeposit(customerId, { ...values, amount });
+    const result = await customerAPI.addDeposit(customerId, { ...values, amount });
     await fetchCustomerData();
-    setShowAddDeposit(false);
-    notify("success", `${formatNaira(amount)} added to ${customer?.name || "the customer"}'s account.`, "Deposit recorded");
+    setShowReceive(false);
+    notify("success", result?.message || `${formatNaira(amount)} received from ${customer?.name || "the customer"}.`, "Money received");
   };
 
-  // Newest deposits first
-  const sortedDeposits = [...deposits].sort(
-    (a, b) => (toDate(b.created_at)?.getTime() || 0) - (toDate(a.created_at)?.getTime() || 0)
-  );
-  const pager = usePagination(sortedDeposits, 10, deposits.length);
+  const handleAdjust = async (values) => {
+    if (values.balance === "" && values.debt === "") throw new Error("Enter what the balance or the amount owed should be.");
+    const result = await customerAPI.adjust(customerId, values);
+    await fetchCustomerData();
+    setShowAdjust(false);
+    notify("success", result?.message || "Account corrected.", "Account corrected");
+  };
 
   // ---- Loading / missing states -------------------------------------------
 
@@ -115,7 +181,7 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
     </button>
   );
 
-  if (loading) {
+  if (loading && !customer) {
     return (
       <div className="pt-0 mt-0 font-raleway">
         <div className="mb-5">{backButton}</div>
@@ -151,37 +217,35 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
 
   // ---- Figures --------------------------------------------------------------
 
-  const balance = parseFloat(customer.balance) || 0;
-  const owing = balance < 0;
-  const creditLimit = parseFloat(customer.credit_limit) || 0;
-  const availableCredit = Math.max(0, creditLimit - (owing ? Math.abs(balance) : 0));
-  const totalDeposits = deposits.reduce((sum, d) => sum + (parseFloat(d.amount) || 0), 0);
-  const lastDeposit = sortedDeposits[0];
+  const balance = num(customer.balance);
+  const debt = num(customer.limit_amount_order);
+  const creditLimit = num(customer.credit_limit);
+  const availableCredit = customer.available_credit != null ? num(customer.available_credit) : Math.max(0, creditLimit - debt);
+  const owing = debt > 0;
 
   const tiles = [
     {
       icon: Wallet,
-      iconClass: owing ? "bg-red-50 text-red-700" : "bg-green-50 text-green-700",
-      label: "Current Balance",
-      value: formatNaira(Math.abs(balance)),
-      hint: owing ? "Owes you" : balance > 0 ? "In credit" : "Settled",
-      hintClass: owing ? "text-red-600" : balance > 0 ? "text-green-700" : "text-gray-500",
+      iconClass: "bg-green-50 text-green-700",
+      label: "On Account",
+      value: formatNaira(balance),
+      hint: balance > 0 ? "Can be spent at the till" : "No money on account",
+      hintClass: balance > 0 ? "text-green-700" : "text-gray-500",
+    },
+    {
+      icon: Scale,
+      iconClass: owing ? "bg-red-50 text-red-700" : "bg-gray-100 text-gray-600",
+      label: "Owes You",
+      value: formatNaira(debt),
+      hint: owing ? "From sales on credit" : "Nothing owed",
+      hintClass: owing ? "text-red-600" : "text-gray-500",
     },
     {
       icon: CreditCard,
       iconClass: "bg-purple-50 text-purple-700",
-      label: "Credit Limit",
-      value: formatNaira(creditLimit),
-      hint: creditLimit > 0 ? `${formatNaira(availableCredit)} still available` : "No credit allowed",
-    },
-    {
-      icon: PiggyBank,
-      iconClass: "bg-blue-50 text-blue-700",
-      label: "Total Deposits",
-      value: formatNaira(totalDeposits),
-      hint: deposits.length
-        ? `${deposits.length} deposit${deposits.length === 1 ? "" : "s"} · last ${formatDay(lastDeposit?.created_at)}`
-        : "No deposits yet",
+      label: "Credit Available",
+      value: formatNaira(availableCredit),
+      hint: creditLimit > 0 ? `of a ${formatNaira(creditLimit)} limit` : "No credit allowed",
     },
   ];
 
@@ -194,6 +258,8 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
   ];
 
   const initial = (customer.name || "?").charAt(0).toUpperCase();
+  const meta = statement.meta || {};
+  const perPage = meta.per_page || 20;
 
   // ---- Render ---------------------------------------------------------------
 
@@ -204,15 +270,21 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
         {backButton}
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button onClick={fetchCustomerData} className={toolbarButtonClass.secondary}>
-            <RefreshCw size={13} />
+            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
             Refresh
           </button>
-          {canDeposit && (
-            <button onClick={() => setShowAddDeposit(true)} className={toolbarButtonClass.primary}>
+          {canAdjust && (
+            <button onClick={() => setShowAdjust(true)} className={toolbarButtonClass.secondary}>
+              <Scale size={13} />
+              Correct Account
+            </button>
+          )}
+          {canReceive && (
+            <button onClick={() => setShowReceive(true)} className={toolbarButtonClass.primary}>
               <Plus size={14} />
-              Add Deposit
+              Receive Money
             </button>
           )}
         </div>
@@ -233,7 +305,7 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
                   owing ? "bg-red-50 text-red-700" : balance > 0 ? "bg-green-50 text-green-700" : "bg-gray-100 text-gray-600"
                 }
               >
-                {owing ? "Debtor" : balance > 0 ? "Creditor" : "Settled"}
+                {owing ? "Debtor" : balance > 0 ? "Money on account" : "Settled"}
               </Badge>
             </div>
           </div>
@@ -243,6 +315,90 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
 
         <div className="grid gap-5 lg:grid-cols-3 lg:items-start">
           <div className="space-y-5 lg:col-span-2">
+            {/* Statement */}
+            <section className="bg-white border border-gray-200">
+              <PanelHeader
+                title="Statement"
+                meta={meta.total ? `${meta.total} line${meta.total === 1 ? "" : "s"} · newest first` : null}
+              >
+                {canReceive && (
+                  <button onClick={() => setShowReceive(true)} className={toolbarButtonClass.secondary}>
+                    <PiggyBank size={13} />
+                    Receive Money
+                  </button>
+                )}
+              </PanelHeader>
+
+              {statement.data.length === 0 ? (
+                statementLoading ? (
+                  <LoadingState label="Loading statement…" />
+                ) : (
+                  <EmptyState
+                    icon={History}
+                    tone={statement.error ? "red" : "gray"}
+                    title={statement.error ? "Couldn't load the statement" : "No money movements yet"}
+                    hint={statement.error || "Money received, sales from their balance or on credit, and corrections appear here"}
+                  />
+                )
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className={`w-full min-w-[36rem] text-sm table-fixed ${statementLoading ? "opacity-60" : ""}`}>
+                      <colgroup>
+                        <col className="w-[22%]" />
+                        <col />
+                        <col className="w-[22%]" />
+                        <col className="w-[20%]" />
+                      </colgroup>
+                      <thead className="border-b border-gray-200 bg-gray-50">
+                        <tr className="text-left">
+                          <th className={`px-5 py-2.5 ${statLabelClass}`}>Date</th>
+                          <th className={`px-3 py-2.5 ${statLabelClass}`}>What</th>
+                          <th className={`px-3 py-2.5 text-right ${statLabelClass}`}>Change</th>
+                          <th className={`px-5 py-2.5 text-right ${statLabelClass}`}>After</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {statement.data.map((entry) => (
+                          <tr key={entry.id} className="align-top">
+                            <td className="px-5 py-3">
+                              <div className="text-gray-900 truncate">{formatDay(entry.created_at)}</div>
+                              <div className="text-xs text-gray-500">{formatClock(entry.created_at)}</div>
+                            </td>
+                            <td className="px-3 py-3">
+                              <div className="font-medium text-gray-900">
+                                {entry.reason_label}
+                                {entry.reference_label && <span className="font-normal text-gray-500"> · {entry.reference_label}</span>}
+                              </div>
+                              {entry.note && <div className="text-xs text-gray-600 break-words">{entry.note}</div>}
+                              {entry.user?.name && <div className="text-[11px] text-gray-400">by {entry.user.name}</div>}
+                            </td>
+                            <td className="px-3 py-3">
+                              <ChangeCell entry={entry} />
+                            </td>
+                            <td className="px-5 py-3 text-right">
+                              <div className="text-gray-900">{formatNaira(entry.balance_after)}</div>
+                              <div className={`text-[11px] ${num(entry.debt_after) > 0 ? "text-red-600" : "text-gray-500"}`}>
+                                owes {formatNaira(entry.debt_after)}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <Pagination
+                    page={statementPage}
+                    pageCount={meta.last_page || 1}
+                    start={(statementPage - 1) * perPage}
+                    shown={statement.data.length}
+                    total={meta.total || 0}
+                    setPage={goToStatementPage}
+                  />
+                </>
+              )}
+            </section>
+
             {/* Details */}
             <section className="bg-white border border-gray-200">
               <PanelHeader title="Details" />
@@ -270,63 +426,6 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
                 ))}
               </dl>
             </section>
-
-            {/* Deposit History */}
-            <section className="bg-white border border-gray-200">
-              <PanelHeader
-                title="Deposit History"
-                meta={deposits.length ? `${deposits.length} · ${formatNaira(totalDeposits)} · newest first` : null}
-              >
-                {canDeposit && (
-                  <button onClick={() => setShowAddDeposit(true)} className={toolbarButtonClass.secondary}>
-                    <Plus size={13} />
-                    Add Deposit
-                  </button>
-                )}
-              </PanelHeader>
-
-              {deposits.length === 0 ? (
-                <EmptyState
-                  icon={History}
-                  title="No deposits yet"
-                  hint="Money the customer pays into their account will appear here"
-                />
-              ) : (
-                <>
-                  <table className="w-full text-sm table-fixed">
-                    <colgroup>
-                      <col className="w-[34%] sm:w-[28%]" />
-                      <col className="w-[30%] sm:w-[22%]" />
-                      <col />
-                    </colgroup>
-                    <thead className="border-b border-gray-200 bg-gray-50">
-                      <tr className="text-left">
-                        <th className={`px-5 py-2.5 ${statLabelClass}`}>Date</th>
-                        <th className={`px-3 py-2.5 text-right ${statLabelClass}`}>Amount</th>
-                        <th className={`px-5 py-2.5 ${statLabelClass}`}>Description</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-100">
-                      {pager.pageRows.map((deposit, index) => (
-                        <tr key={deposit.id ?? index} className="transition-colors hover:bg-blue-50/50">
-                          <td className="px-5 py-3">
-                            <div className="text-gray-900 truncate">{formatDay(deposit.created_at)}</div>
-                            <div className="text-xs text-gray-500">{formatClock(deposit.created_at)}</div>
-                          </td>
-                          <td className="px-3 py-3 font-semibold text-right text-green-700 truncate">
-                            {formatNaira(deposit.amount)}
-                          </td>
-                          <td className="px-5 py-3 text-gray-700 break-words">
-                            {deposit.description || <span className="text-gray-400">—</span>}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  <Pagination {...pager} shown={pager.pageRows.length} />
-                </>
-              )}
-            </section>
           </div>
 
           {/* Notes */}
@@ -346,18 +445,37 @@ const CustomerProfile = ({ customerId: customerIdProp, onBack: onBackProp }) => 
         </div>
       </div>
 
-      {canDeposit && showAddDeposit && (
+      {canReceive && showReceive && (
         <FormModal
-          title="Add Deposit"
-          subtitle={`Pay into ${customer.name}'s account`}
+          title="Receive Money"
+          subtitle={
+            owing
+              ? `${customer.name} owes ${formatNaira(debt)}: this pays that off first, the rest goes to their balance`
+              : `Goes to ${customer.name}'s balance, to spend at the till`
+          }
           icon={PiggyBank}
-          fields={DEPOSIT_FIELDS}
+          fields={RECEIVE_FIELDS}
           initialValues={{ amount: "", description: "" }}
-          submitLabel="Add Deposit"
+          submitLabel="Record Payment"
           busyLabel="Recording…"
-          errorTitle="Deposit not recorded"
-          onSubmit={handleAddDeposit}
-          onClose={() => setShowAddDeposit(false)}
+          errorTitle="Payment not recorded"
+          onSubmit={handleReceive}
+          onClose={() => setShowReceive(false)}
+        />
+      )}
+
+      {canAdjust && showAdjust && (
+        <FormModal
+          title="Correct Account"
+          subtitle="Enter what the balance and amount owed should be. The difference goes on the statement with your reason."
+          icon={Scale}
+          fields={ADJUST_FIELDS}
+          initialValues={{ balance: String(balance.toFixed(2)), debt: String(debt.toFixed(2)), reason: "" }}
+          submitLabel="Save Correction"
+          busyLabel="Saving…"
+          errorTitle="Account not corrected"
+          onSubmit={handleAdjust}
+          onClose={() => setShowAdjust(false)}
         />
       )}
     </div>

@@ -243,6 +243,22 @@ export const customerAPI = {
   getCustomerDeposits: (customerId) =>
     apiRequest(`/customers/${customerId}/deposits`, { errorLabel: "Failed to fetch deposits" }),
 
+  // Statement: every change to their balance and debt, newest first: { customer, data, meta }
+  getLedger: (customerId, page = 1) =>
+    apiRequest(`/customers/${customerId}/ledger?page=${page}&per_page=20`, { errorLabel: "Failed to load the statement" }),
+
+  // Admins: set the balance and/or debt to these amounts, with a reason
+  adjust: (customerId, { balance, debt, reason }) =>
+    apiRequest(`/customers/${customerId}/adjustments`, {
+      method: "POST",
+      errorLabel: "Failed to correct the account",
+      body: {
+        balance: balance === "" || balance == null ? undefined : parseFloat(balance),
+        debt: debt === "" || debt == null ? undefined : parseFloat(debt),
+        reason,
+      },
+    }),
+
   addDeposit: (customerId, depositData) =>
     apiRequest(`/customers/${customerId}/deposit`, {
       method: "POST",
