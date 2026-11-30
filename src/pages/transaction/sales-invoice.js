@@ -1583,21 +1583,22 @@ export default function SalesInvoice() {
 										<option
 											key={cust.id}
 											value={cust.id}
+											// No credit left (limit reached, or no limit): can't buy on credit
 											disabled={
 												paymentMethod === "credit_limit" &&
-												Number(cust.credit_limit) === 0
-											} // 🔒 Disable customers with no credit limit
+												Number(cust.available_credit ?? cust.credit_limit) <= 0
+											}
 										>
 											{cust.name} —{" "}
 											{paymentMethod === "customer_balance"
 												? `Balance ${formatNaira(cust.balance)}`
-												: `Credit limit ${formatNaira(cust.credit_limit)}`}
+												: `${formatNaira(cust.available_credit ?? cust.credit_limit)} credit left`}
 										</option>
 									))}
 								</Select>
 								{paymentMethod === "credit_limit" && (
 									<p className="mt-1.5 text-xs text-gray-500">
-										Customers without a credit limit can&apos;t be selected.
+										Customers with no credit left can&apos;t be selected.
 									</p>
 								)}
 							</div>
