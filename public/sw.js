@@ -11,9 +11,16 @@
 //   header X-SellaPad-Offline: 1.
 // Writes (POST/PUT/DELETE) are never saved or replayed here.
 //
+// - Offline, a list (payments, receipts, stock ledger...) is answered for any
+//   filter or page from the complete copy saved after sign-in, see
+//   public/offline-data.js and src/offline/saveData.js.
+//
 // Registered by src/offline/connection.js as /sw.js?api=<backend /api URL>.
 
-const VERSION = "v1";
+importScripts("/offline-data.js");
+
+// v2: API answers are saved under a normalised key (see sellapadApiKey)
+const VERSION = "v2";
 const STATIC_CACHE = `sellapad-static-${VERSION}`;
 const PAGE_CACHE = `sellapad-pages-${VERSION}`;
 const API_CACHE = `sellapad-api-${VERSION}`;
@@ -131,29 +138,94 @@ let lastProbe = 0;
 
 async function apiRead(request) {
   const cache = await caches.open(API_CACHE);
-  const saved = await cache.match(request, { ignoreVary: true });
+  const key = self.sellapadApiKey(request);
+  const saved = await cache.match(key, { ignoreVary: true });
+  const canAnswer = Boolean(saved) || (await hasSavedList(cache, request));
 
   const down = backendDownSince > 0;
-  if (down && saved && Date.now() - lastProbe < RETRY_EVERY_MS) return offlineCopy(saved);
+  if (down && canAnswer && Date.now() - lastProbe < RETRY_EVERY_MS) {
+    const answer = await offlineAnswer(cache, request, saved);
+    if (answer) return answer;
+  }
   if (down) lastProbe = Date.now();
 
   try {
     // Don't keep someone waiting long when there's a saved copy to show
-    const response = await withTimeout(fetch(request), saved ? SAVED_TIMEOUT_MS : API_TIMEOUT_MS);
+    const response = await withTimeout(fetch(request), canAnswer ? SAVED_TIMEOUT_MS : API_TIMEOUT_MS);
     // Server up but broken (database down, 502/503 from the host): treat as offline
     if (response.status >= 500) throw new Error(`server error ${response.status}`);
     backendDownSince = 0;
-    if (response.ok) cache.put(request, response.clone());
+    if (response.ok) cache.put(key, await stamped(response.clone()));
     return response;
   } catch {
     if (!backendDownSince) backendDownSince = Date.now();
     lastProbe = Date.now();
-    if (saved) return offlineCopy(saved);
+    const answer = await offlineAnswer(cache, request, saved);
+    if (answer) return answer;
     return new Response(
       JSON.stringify({ message: "You're offline, and this hasn't been opened on this computer while online yet.", offline: true }),
       { status: 503, headers: { "Content-Type": "application/json", "X-SellaPad-Offline": "1" } }
     );
   }
+}
+
+// ---- Answering from the complete lists (public/offline-data.js) -----------------
+
+const apiPath = (url) => url.pathname.slice(new URL(API_BASE).pathname.replace(/\/+$/, "").length) || "/";
+
+const savedListKey = (spec, url) => {
+  const variant = {};
+  (spec.variants || []).forEach((name) => {
+    const value = url.searchParams.get(name);
+    if (value) variant[name] = value;
+  });
+  return self.sellapadDatasetKey(API_BASE, apiPath(url), variant);
+};
+
+async function hasSavedList(cache, request) {
+  const url = new URL(request.url);
+  const spec = self.sellapadFindList(apiPath(url));
+  return Boolean(spec && (await cache.match(savedListKey(spec, url))));
+}
+
+// Who's signed in (for "My tasks") and other saved lists a summary needs
+async function answerContext(cache) {
+  const saved = await cache.match(self.sellapadDatasetKey(API_BASE, "/__context__"));
+  const context = saved ? await saved.json().catch(() => ({})) : {};
+  const lists = {};
+  for (const path of ["/supplier-payments"]) {
+    const list = await cache.match(self.sellapadDatasetKey(API_BASE, path));
+    lists[path] = list ? await list.json().catch(() => null) : null;
+  }
+  return { permissions: context.permissions || [], dataset: (path) => lists[path] || null };
+}
+
+/** The best offline answer: the complete list, filtered, unless a newer exact copy exists */
+async function offlineAnswer(cache, request, saved) {
+  const url = new URL(request.url);
+  const spec = self.sellapadFindList(apiPath(url));
+  if (spec) {
+    const list = await cache.match(savedListKey(spec, url));
+    const dataset = list ? await list.json().catch(() => null) : null;
+    const savedAt = Number(saved?.headers.get("X-SellaPad-Saved-At")) || 0;
+    if (dataset && !(saved && savedAt > dataset.savedAt)) {
+      const body = self.sellapadAnswer(spec, dataset, url, await answerContext(cache));
+      if (body) {
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "X-SellaPad-Offline": "1" },
+        });
+      }
+    }
+  }
+  return saved ? offlineCopy(saved) : null;
+}
+
+// Remember when an answer was saved, so the newest copy wins offline
+async function stamped(response) {
+  const headers = new Headers(response.headers);
+  headers.set("X-SellaPad-Saved-At", String(Date.now()));
+  return new Response(await response.blob(), { status: response.status, statusText: response.statusText, headers });
 }
 
 async function offlineCopy(saved) {
