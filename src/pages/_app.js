@@ -1,4 +1,6 @@
 // pages/_app.js
+// First: makes hidden background copies of the app read-only (offline/prefetch.js)
+import { isBackgroundCopy } from '../offline/background';
 import { raleway } from '../../libs/fonts';
 import Layout from '../components/Layout';
 import '../styles/globals.css'
@@ -20,6 +22,8 @@ export default function MyApp({
 
   // Offline mode: save the app so it opens without internet (public/sw.js)
   useEffect(() => {
+    // A hidden copy only loads its page; the real window does the rest
+    if (isBackgroundCopy()) return;
     startOffline();
     // Offline sales saved on this computer sync by themselves when it's back
     startAutoSync();
@@ -58,7 +62,7 @@ export default function MyApp({
             </Layout>
           )}
         </RouteGuard>
-        <IdleSignOut />
+        {!isBackgroundCopy() && <IdleSignOut />}
       </main>
     </AuthProvider>
   );

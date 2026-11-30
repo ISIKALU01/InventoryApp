@@ -8,6 +8,7 @@ import http from "../../services/http";
 import { getLocalStorage, removeLocalStorage, setLocalStorage } from "../../utils/auth";
 import { hasPermission } from "../../utils/permissions";
 import { clearOfflineData } from "../offline/connection";
+import { forgetOfflineSave, stopOfflineSave } from "../offline/prefetch";
 
 const AuthContext = createContext(null);
 
@@ -81,11 +82,15 @@ export function AuthProvider({ children }) {
   const startSession = useCallback((token, sessionUser) => {
     setLocalStorage("token", token);
     setLocalStorage("user", JSON.stringify(sessionUser));
+    // Save every page for offline use again for whoever just signed in (Layout starts it)
+    forgetOfflineSave();
     setUser(sessionUser);
     setStatus("ready");
   }, []);
 
   const logout = useCallback(async () => {
+    // Stop saving pages in the background before this user's data is cleared
+    stopOfflineSave();
     try {
       // Revoke the token on the server, not just in this browser
       await http.post("/logout");

@@ -1,17 +1,34 @@
 // Top-bar badge and banner that say whether the app is online. Offline, the
 // app shows the data saved the last time it was online, and can't save changes.
 import { useEffect, useState } from "react";
-import { CloudOff, Download, RefreshCw, Wifi } from "lucide-react";
+import { CloudOff, Download, Loader2, RefreshCw, Wifi } from "lucide-react";
 import { UPDATE_EVENT, useConnection } from "./connection";
+import { useOfflineSave } from "./prefetch";
 
 const time = (ms) =>
   ms ? new Date(ms).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : null;
 
 export function ConnectionBadge() {
   const { online } = useConnection();
+  const { running, done, total, savedAt } = useOfflineSave();
+
+  if (online && running) {
+    return (
+      <span
+        className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50"
+        title="Saving every page you can open, with its data, so SellaPad works without internet"
+        role="status"
+      >
+        <Loader2 size={13} className="animate-spin" /> Saving for offline {done}/{total}
+      </span>
+    );
+  }
 
   return online ? (
-    <span className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-green-700 bg-green-50" title="Connected to SellaPad">
+    <span
+      className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-green-700 bg-green-50"
+      title={savedAt ? `Connected to SellaPad. Every page was saved for offline use at ${time(savedAt)}.` : "Connected to SellaPad"}
+    >
       <Wifi size={13} /> Online
     </span>
   ) : (

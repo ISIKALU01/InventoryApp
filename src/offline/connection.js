@@ -61,7 +61,7 @@ export const isOnline = () => state.online;
 
 // On in production builds. NEXT_PUBLIC_OFFLINE_IN_DEV=true turns it on under
 // `next dev` too, but dev reloads code all the time, so test with build + start.
-const offlineEnabled = () =>
+export const offlineEnabled = () =>
   process.env.NODE_ENV === "production" || process.env.NEXT_PUBLIC_OFFLINE_IN_DEV === "true";
 
 const postToWorker = async (message) => {

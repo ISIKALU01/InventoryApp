@@ -5,6 +5,7 @@ import InboxBell from './InboxBell';
 import AppGuideModal, { AppGuideButton } from './AppGuide';
 import { ConnectionBadge, InstallAppButton, OfflineBanner, UpdateBanner } from '../offline/ConnectionBadge';
 import { SyncButton } from '../offline/SyncButton';
+import { saveDataForOffline } from '../offline/prefetch';
 import { useAuth } from '../context/AuthContext';
 import { useState, useEffect, useCallback } from 'react';
 
@@ -20,7 +21,17 @@ export default function Layout({ children }) {
   const [isMobile, setIsMobile] = useState(false);
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const closeGuide = useCallback(() => setIsGuideOpen(false), []);
-  const { can } = useAuth();
+  const { can, user } = useAuth();
+
+  // Save every page this user may open, with its data, for offline use: on
+  // sign-in, then when the app opens or the internet is back if over an hour old
+  useEffect(() => {
+    if (!user) return undefined;
+    saveDataForOffline(user);
+    const onOnline = () => setTimeout(() => saveDataForOffline(user), 5000);
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [user]);
 
   useEffect(() => {
     // Check if window is available (client-side)
