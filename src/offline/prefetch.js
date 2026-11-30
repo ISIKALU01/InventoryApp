@@ -7,12 +7,15 @@
 // exactly as it would on screen, and the service worker keeps a copy. The
 // frames are read-only (see background.js).
 //
+// Then saveData.js saves the data behind every filter, page and detail view.
+//
 // Runs on sign-in, and when the app opens or the internet comes back if the
 // last full save is over an hour old. Signing out stops it.
 import { useSyncExternalStore } from "react";
 import { ANY_USER_PATHS, HOME_PATHS, PAGE_PERMISSIONS, canAccessPath } from "../../utils/permissions";
 import { BACKGROUND_NAME, isBackgroundCopy } from "./background";
 import { offlineEnabled } from "./connection";
+import { OfflineStop, saveDataForOffline as saveAllData } from "./saveData";
 
 const LAST_RUN_KEY = "sellapad:offline-saved";
 const STALE_AFTER_MS = 60 * 60_000;
@@ -36,7 +39,16 @@ export const pagesFor = (user) => {
 
 // ---- State shown in the top bar ----------------------------------------------
 
-let state = { running: false, done: 0, total: 0, savedAt: null };
+// Share of the bar each stage fills: the pages, then the complete lists,
+// per-bank and per-customer lists, and the report periods and details
+const STAGES = [
+  { from: 0, to: 30, label: "Saving pages" },
+  { from: 30, to: 55, label: "Saving lists" },
+  { from: 55, to: 70, label: "Saving statements" },
+  { from: 70, to: 100, label: "Saving reports and details" },
+];
+
+let state = { running: false, percent: 0, label: "", savedAt: null };
 const listeners = new Set();
 const emit = (patch) => {
   state = { ...state, ...patch };
@@ -47,7 +59,7 @@ const subscribe = (listener) => {
   return () => listeners.delete(listener);
 };
 
-/** { running, done, total, savedAt } */
+/** { running, percent (0-100), label, savedAt } */
 export const useOfflineSave = () =>
   useSyncExternalStore(
     subscribe,
@@ -117,26 +129,57 @@ const loadInBackground = (path, current) =>
     document.body.appendChild(frame);
   });
 
+// Progress within a stage, as a share of the whole bar (never going back)
+const progress = (stage, done, total) => {
+  const { from, to, label } = STAGES[stage];
+  const percent = Math.floor(from + ((to - from) * (total ? done / total : 1)));
+  emit({ percent: Math.max(state.percent, Math.min(percent, 100)), label });
+};
+
 const saveAll = async (user) => {
   const current = { cancelled: false, frames: new Set() };
   run = current;
   const queue = pagesFor(user);
-  emit({ running: true, done: 0, total: queue.length });
+  const pages = queue.length;
+  let opened = 0;
+  emit({ running: true, percent: 0, label: STAGES[0].label });
 
   try {
     await navigator.serviceWorker.ready;
     const worker = async () => {
       while (queue.length && !current.cancelled && navigator.onLine) {
         await loadInBackground(queue.shift(), current);
-        if (!current.cancelled) emit({ done: state.done + 1 });
+        opened += 1;
+        if (!current.cancelled) progress(0, opened, pages);
       }
     };
     await Promise.all(Array.from({ length: AT_ONCE }, worker));
+    if (current.cancelled || queue.length) return;
 
-    if (!current.cancelled && !queue.length) {
+    // The data behind every filter, page and detail view
+    let token = null;
+    try {
+      token = localStorage.getItem("token");
+    } catch {
+      // No token to read: the pages are saved, the rest next time
+    }
+    if (!token) return;
+    try {
+      await saveAllData({
+        user,
+        token,
+        isCancelled: () => current.cancelled || !navigator.onLine,
+        onProgress: (stage, done, total) => !current.cancelled && progress(stage, done, total),
+      });
+    } catch (error) {
+      if (error instanceof OfflineStop) return; // offline again, or signed out: the rest next time
+      throw error;
+    }
+
+    if (!current.cancelled) {
       const savedAt = Date.now();
       writeLastRun({ user: user.id, at: savedAt });
-      emit({ savedAt });
+      emit({ savedAt, percent: 100 });
     }
   } finally {
     if (run === current) {
