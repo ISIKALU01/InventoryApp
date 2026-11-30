@@ -10,16 +10,25 @@ const time = (ms) =>
 
 export function ConnectionBadge() {
   const { online } = useConnection();
-  const { running, done, total, savedAt } = useOfflineSave();
+  const { running, percent, label, savedAt } = useOfflineSave();
 
   if (online && running) {
     return (
       <span
-        className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-blue-700 bg-blue-50"
-        title="Saving every page you can open, with its data, so SellaPad works without internet"
-        role="status"
+        className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50"
+        title={`${label}: every page you can open, with its lists, filters and details, so SellaPad works without internet`}
+        role="progressbar"
+        aria-label="Saving for offline use"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent}
       >
-        <Loader2 size={13} className="animate-spin" /> Saving for offline {done}/{total}
+        <Loader2 size={13} className="animate-spin shrink-0" />
+        <span className="whitespace-nowrap">Saving for offline</span>
+        <span className="relative w-24 h-1.5 overflow-hidden bg-blue-100">
+          <span className="absolute inset-y-0 left-0 bg-blue-600 transition-[width] duration-500" style={{ width: `${percent}%` }} />
+        </span>
+        <span className="w-8 text-right tabular-nums">{percent}%</span>
       </span>
     );
   }
